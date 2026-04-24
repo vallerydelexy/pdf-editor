@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
-import { Download, UploadCloud } from "lucide-react";
+import { Download, UploadCloud, ChevronLeft, ChevronRight } from "lucide-react";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.min.mjs",
@@ -12,25 +12,31 @@ export default function PdfEditor() {
   const [pdfBytes, setPdfBytes] = useState(null);
   const [textItems, setTextItems] = useState([]);
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
-  const [scale, setScale] = useState(1.5);
+  const [scale] = useState(1.5);
   const [originalPdfDoc, setOriginalPdfDoc] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(0);
+  const [allPagesTextItems, setAllPagesTextItems] = useState({});
 
   const canvasRef = useRef(null);
   const fileInputRef = useRef(null);
+  const pdfDocRef = useRef(null);
+  const renderTaskRef = useRef(null);
+  const isRenderingRef = useRef(false);
+  const renderVersionRef = useRef(0);
 
-  const processFile = async (file) => {
-    if (!file || file.type !== "application/pdf") return;
+  // Render a specific page
+  const renderPage = async (pageNumber) => {
+    if (!pdfDocRef.current || !canvasRef.current) return;
 
-    const arrayBuffer = await file.arrayBuffer();
-    const pdfBytesCopy = arrayBuffer.slice(0);
-    setPdfBytes(pdfBytesCopy);
+    // Cancel any ongoing render task
+    if (renderTaskRef.current) {
+      renderTaskRef.current.cancel();
+      renderTaskRef.current = null;
+    }
 
-    const pdfDoc = await PDFDocument.load(pdfBytesCopy);
-    setOriginalPdfDoc(pdfDoc);
-
-    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-    const page = await pdf.getPage(1);
+    const page = await pdfDocRef.current.getPage(pageNumber);
     const viewport = page.getViewport({ scale });
 
     setDimensions({ width: viewport.width, height: viewport.height });
@@ -45,26 +51,59 @@ export default function PdfEditor() {
     canvas.style.height = `${viewport.height}px`;
     context.scale(dpr, dpr);
 
-    await page.render({ canvasContext: context, viewport }).promise;
+    renderTaskRef.current = page.render({ canvasContext: context, viewport });
+    await renderTaskRef.current.promise;
+    renderTaskRef.current = null;
 
-    const textContent = await page.getTextContent();
-    const extractedItems = textContent.items.map((item, index) => {
-      const tx = item.transform;
-      return {
-        id: index,
-        originalText: item.str,
-        text: item.str,
-        x: tx[4],
-        y: tx[5],
-        fontSize: tx[0],
-        width: item.width,
-        height: item.height,
-        isEditing: false,
-        isChanged: false,
-      };
-    });
+    // Extract text for this page if not already extracted
+    if (!allPagesTextItems[pageNumber]) {
+      const textContent = await page.getTextContent();
+      const extractedItems = textContent.items.map((item, index) => {
+        const tx = item.transform;
+        return {
+          id: `${pageNumber}-${index}`,
+          originalText: item.str,
+          text: item.str,
+          x: tx[4],
+          y: tx[5],
+          fontSize: tx[0],
+          width: item.width,
+          height: item.height,
+          isEditing: false,
+          isChanged: false,
+        };
+      });
 
-    setTextItems(extractedItems);
+      setAllPagesTextItems((prev) => ({
+        ...prev,
+        [pageNumber]: extractedItems,
+      }));
+      setTextItems(extractedItems);
+    } else {
+      setTextItems(allPagesTextItems[pageNumber]);
+    }
+  };
+
+  const processFile = async (file) => {
+    if (!file || file.type !== "application/pdf") return;
+
+    const arrayBuffer = await file.arrayBuffer();
+    const pdfBytesCopy = arrayBuffer.slice(0);
+    setPdfBytes(pdfBytesCopy);
+
+    const pdfDoc = await PDFDocument.load(pdfBytesCopy);
+    setOriginalPdfDoc(pdfDoc);
+
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    pdfDocRef.current = pdf;
+
+    const numPages = pdf.numPages;
+    setTotalPages(numPages);
+    setCurrentPage(1);
+    setAllPagesTextItems({});
+
+    // Render first page
+    await renderPage(1);
   };
 
   const handleFileUpload = async (e) => {
@@ -102,17 +141,23 @@ export default function PdfEditor() {
   };
 
   const handleTextChange = (id, newText) => {
-    setTextItems((items) =>
-      items.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              text: newText,
-              isChanged: newText !== item.originalText,
-            }
-          : item,
-      ),
+    const updatedItems = textItems.map((item) =>
+      item.id === id
+        ? {
+            ...item,
+            text: newText,
+            isChanged: newText !== item.originalText,
+          }
+        : item,
     );
+
+    setTextItems(updatedItems);
+
+    // Update the allPagesTextItems state with the updated items
+    setAllPagesTextItems((prev) => ({
+      ...prev,
+      [currentPage]: updatedItems,
+    }));
   };
 
   const handleBlur = (id) => {
@@ -123,16 +168,61 @@ export default function PdfEditor() {
     );
   };
 
+  const goToNextPage = () => {
+    if (currentPage < totalPages) {
+      // Save current page's text items before navigating
+      setAllPagesTextItems((prev) => ({
+        ...prev,
+        [currentPage]: textItems,
+      }));
+
+      const nextPage = currentPage + 1;
+      setCurrentPage(nextPage);
+      renderPage(nextPage);
+    }
+  };
+
+  const goToPreviousPage = () => {
+    if (currentPage > 1) {
+      // Save current page's text items before navigating
+      setAllPagesTextItems((prev) => ({
+        ...prev,
+        [currentPage]: textItems,
+      }));
+
+      const prevPage = currentPage - 1;
+      setCurrentPage(prevPage);
+      renderPage(prevPage);
+    }
+  };
+
   useEffect(() => {
     if (!pdfBytes || !originalPdfDoc || textItems.length === 0) return;
+    const changedItems = textItems.filter((item) => item.isChanged);
+    if (changedItems.length === 0) return;
 
-    const renderPdf = async () => {
+    // Debounce: wait 300ms after the last change before rendering
+    const timer = setTimeout(async () => {
+      // Guard: skip if a render is already in progress
+      if (isRenderingRef.current) return;
+
+      // Version stamp: lets us detect if a newer render started while we awaited
+      const version = ++renderVersionRef.current;
+      isRenderingRef.current = true;
+
       try {
-        const pdfDoc = await PDFDocument.load(pdfBytes);
-        const page = pdfDoc.getPages()[0];
-        const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
+        if (renderTaskRef.current) {
+          renderTaskRef.current.cancel();
+          renderTaskRef.current = null;
+        }
 
-        const changedItems = textItems.filter((item) => item.isChanged);
+        const pdfDoc = await PDFDocument.load(pdfBytes);
+
+        // Bail out if a newer render has since been requested
+        if (version !== renderVersionRef.current) return;
+
+        const page = pdfDoc.getPages()[currentPage - 1];
+        const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
 
         for (const item of changedItems) {
           page.drawRectangle({
@@ -142,7 +232,6 @@ export default function PdfEditor() {
             height: item.fontSize + 2,
             color: rgb(1, 1, 1),
           });
-
           page.drawText(item.text, {
             x: item.x,
             y: item.y,
@@ -154,16 +243,18 @@ export default function PdfEditor() {
 
         const modifiedPdfBytes = await pdfDoc.save();
 
+        // Check again after the second await
+        if (version !== renderVersionRef.current) return;
+
         const pdf = await pdfjsLib.getDocument({ data: modifiedPdfBytes })
           .promise;
-        const pdfPage = await pdf.getPage(1);
+        const pdfPage = await pdf.getPage(currentPage);
         const viewport = pdfPage.getViewport({ scale });
 
         const canvas = canvasRef.current;
         if (!canvas) return;
 
         const context = canvas.getContext("2d");
-
         const dpr = window.devicePixelRatio || 1;
         canvas.width = viewport.width * dpr;
         canvas.height = viewport.height * dpr;
@@ -171,41 +262,56 @@ export default function PdfEditor() {
         canvas.style.height = `${viewport.height}px`;
         context.scale(dpr, dpr);
 
-        await pdfPage.render({ canvasContext: context, viewport }).promise;
+        renderTaskRef.current = pdfPage.render({
+          canvasContext: context,
+          viewport,
+        });
+        await renderTaskRef.current.promise;
+        renderTaskRef.current = null;
       } catch (error) {
-        console.error("Error re-rendering PDF:", error);
+        if (error?.name !== "RenderingCancelledException") {
+          console.error("Error re-rendering PDF:", error);
+        }
+      } finally {
+        isRenderingRef.current = false;
       }
-    };
+    }, 300);
 
-    renderPdf();
-  }, [textItems, pdfBytes, originalPdfDoc, scale]);
+    return () => clearTimeout(timer);
+  }, [textItems, pdfBytes, originalPdfDoc, scale, currentPage]);
 
   const exportPdf = async () => {
     if (!pdfBytes) return;
 
     const pdfDoc = await PDFDocument.load(pdfBytes);
-    const page = pdfDoc.getPages()[0];
     const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
 
-    const changedItems = textItems.filter((item) => item.isChanged);
+    // Apply changes to all pages
+    Object.keys(allPagesTextItems).forEach((pageNum) => {
+      const pageNumber = parseInt(pageNum);
+      const page = pdfDoc.getPages()[pageNumber - 1];
+      const changedItems = allPagesTextItems[pageNum].filter(
+        (item) => item.isChanged,
+      );
 
-    for (const item of changedItems) {
-      page.drawRectangle({
-        x: item.x,
-        y: item.y - item.fontSize * 0.2,
-        width: item.width + 10,
-        height: item.fontSize + 2,
-        color: rgb(1, 1, 1),
-      });
+      for (const item of changedItems) {
+        page.drawRectangle({
+          x: item.x,
+          y: item.y - item.fontSize * 0.2,
+          width: item.width + 10,
+          height: item.fontSize + 2,
+          color: rgb(1, 1, 1),
+        });
 
-      page.drawText(item.text, {
-        x: item.x,
-        y: item.y,
-        size: item.fontSize,
-        font: helveticaFont,
-        color: rgb(0, 0, 0),
-      });
-    }
+        page.drawText(item.text, {
+          x: item.x,
+          y: item.y,
+          size: item.fontSize,
+          font: helveticaFont,
+          color: rgb(0, 0, 0),
+        });
+      }
+    });
 
     const modifiedPdfBytes = await pdfDoc.save();
     const blob = new Blob([modifiedPdfBytes], { type: "application/pdf" });
@@ -230,63 +336,89 @@ export default function PdfEditor() {
       {/* Main Content Area */}
       <div className={`flex-1 ${pdfBytes ? "p-8 overflow-auto" : "p-0"}`}>
         {pdfBytes ? (
-          <div className="flex justify-center p-8">
-            <div
-              className="relative bg-white shadow-xl border border-gray-300 overflow-hidden"
-              style={{ width: dimensions.width, height: dimensions.height }}
-            >
-              <canvas ref={canvasRef} className="absolute top-0 left-0" />
+          <div className="flex flex-col items-center gap-4">
+            {/* Page Navigation */}
+            <div className="flex items-center gap-4 bg-white px-6 py-3 rounded-lg shadow-md border border-gray-200">
+              <button
+                onClick={goToPreviousPage}
+                disabled={currentPage === 1}
+                className="p-2 rounded hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                title="Previous page"
+              >
+                <ChevronLeft size={20} />
+              </button>
+              <span className="text-sm font-medium text-gray-700 min-w-[100px] text-center">
+                Page {currentPage} of {totalPages}
+              </span>
+              <button
+                onClick={goToNextPage}
+                disabled={currentPage === totalPages}
+                className="p-2 rounded hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                title="Next page"
+              >
+                <ChevronRight size={20} />
+              </button>
+            </div>
 
-              {textItems.map((item) => {
-                const cssLeft = item.x * scale;
-                const cssBottom = item.y * scale;
-                const cssFontSize = item.fontSize * scale;
+            {/* PDF Canvas */}
+            <div className="flex justify-center">
+              <div
+                className="relative bg-white shadow-xl border border-gray-300 overflow-hidden"
+                style={{ width: dimensions.width, height: dimensions.height }}
+              >
+                <canvas ref={canvasRef} className="absolute top-0 left-0" />
 
-                if (item.text.trim() === "") return null;
+                {textItems.map((item) => {
+                  const cssLeft = item.x * scale;
+                  const cssBottom = item.y * scale;
+                  const cssFontSize = item.fontSize * scale;
 
-                return (
-                  <div
-                    key={item.id}
-                    style={{
-                      position: "absolute",
-                      left: `${cssLeft}px`,
-                      bottom: `${cssBottom}px`,
-                      fontSize: `${cssFontSize}px`,
-                      lineHeight: 1,
-                      fontFamily: "Helvetica, sans-serif",
-                      whiteSpace: "nowrap",
-                      transform: "translateY(20%)",
-                    }}
-                    className="group"
-                  >
-                    {item.isEditing ? (
-                      <input
-                        autoFocus
-                        value={item.text}
-                        onChange={(e) =>
-                          handleTextChange(item.id, e.target.value)
-                        }
-                        onBlur={() => handleBlur(item.id)}
-                        onKeyDown={(e) =>
-                          e.key === "Enter" && handleBlur(item.id)
-                        }
-                        className="bg-yellow-100 border border-blue-500 outline-none text-black"
-                        style={{
-                          fontSize: "inherit",
-                          width: `${Math.max(item.text.length, 5)}ch`,
-                        }}
-                      />
-                    ) : (
-                      <span
-                        onClick={() => handleTextClick(item.id)}
-                        className={`cursor-pointer border border-transparent hover:border-blue-500 hover:bg-blue-50/50 text-transparent ${item.isChanged ? "bg-blue-50/50" : "hover:text-black"}`}
-                      >
-                        {item.text}
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
+                  if (item.text.trim() === "") return null;
+
+                  return (
+                    <div
+                      key={item.id}
+                      style={{
+                        position: "absolute",
+                        left: `${cssLeft}px`,
+                        bottom: `${cssBottom}px`,
+                        fontSize: `${cssFontSize}px`,
+                        lineHeight: 1,
+                        fontFamily: "Helvetica, sans-serif",
+                        whiteSpace: "nowrap",
+                        transform: "translateY(20%)",
+                      }}
+                      className="group"
+                    >
+                      {item.isEditing ? (
+                        <input
+                          autoFocus
+                          value={item.text}
+                          onChange={(e) =>
+                            handleTextChange(item.id, e.target.value)
+                          }
+                          onBlur={() => handleBlur(item.id)}
+                          onKeyDown={(e) =>
+                            e.key === "Enter" && handleBlur(item.id)
+                          }
+                          className="bg-yellow-100 border border-blue-500 outline-none text-black"
+                          style={{
+                            fontSize: "inherit",
+                            width: `${Math.max(item.text.length, 5)}ch`,
+                          }}
+                        />
+                      ) : (
+                        <span
+                          onClick={() => handleTextClick(item.id)}
+                          className={`cursor-pointer border border-transparent hover:border-blue-500 hover:bg-blue-50/50 text-transparent ${item.isChanged ? "bg-blue-50/50" : "hover:text-black"}`}
+                        >
+                          {item.text}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         ) : (
@@ -352,6 +484,7 @@ export default function PdfEditor() {
             <ul className="text-sm text-gray-600 space-y-2">
               <li>Click on any text to edit</li>
               <li>Press Enter to save changes</li>
+              <li>Use navigation to switch pages</li>
               <li>Changes update in real-time</li>
               <li>Export when finished</li>
             </ul>
