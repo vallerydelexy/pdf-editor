@@ -1,7 +1,13 @@
 import { useState, useRef, useEffect } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
-import { Download, UploadCloud, ChevronLeft, ChevronRight } from "lucide-react";
+import {
+  Download,
+  UploadCloud,
+  ChevronLeft,
+  ChevronRight,
+  Hash,
+} from "lucide-react";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.min.mjs",
@@ -18,6 +24,8 @@ export default function PdfEditor() {
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(0);
   const [allPagesTextItems, setAllPagesTextItems] = useState({});
+  const [pageThumbnails, setPageThumbnails] = useState({});
+  const [pageInputValue, setPageInputValue] = useState("1");
 
   const canvasRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -84,6 +92,48 @@ export default function PdfEditor() {
     }
   };
 
+  // Generate thumbnail for a specific page
+  const generateThumbnail = async (pageNumber) => {
+    if (!pdfDocRef.current || pageThumbnails[pageNumber]) return;
+
+    try {
+      const page = await pdfDocRef.current.getPage(pageNumber);
+      const viewport = page.getViewport({ scale: 0.2 }); // Small scale for thumbnails
+
+      // Create a temporary canvas for thumbnail
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d");
+
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+
+      await page.render({ canvasContext: context, viewport }).promise;
+
+      // Convert canvas to data URL
+      const thumbnailDataUrl = canvas.toDataURL();
+
+      setPageThumbnails((prev) => ({
+        ...prev,
+        [pageNumber]: thumbnailDataUrl,
+      }));
+    } catch (error) {
+      console.error(
+        `Error generating thumbnail for page ${pageNumber}:`,
+        error,
+      );
+    }
+  };
+
+  // Generate all thumbnails
+  const generateAllThumbnails = async () => {
+    if (!pdfDocRef.current) return;
+
+    const numPages = pdfDocRef.current.numPages;
+    for (let i = 1; i <= numPages; i++) {
+      await generateThumbnail(i);
+    }
+  };
+
   const processFile = async (file) => {
     if (!file || file.type !== "application/pdf") return;
 
@@ -100,10 +150,15 @@ export default function PdfEditor() {
     const numPages = pdf.numPages;
     setTotalPages(numPages);
     setCurrentPage(1);
+    setPageInputValue("1");
     setAllPagesTextItems({});
+    setPageThumbnails({});
 
     // Render first page
     await renderPage(1);
+
+    // Generate thumbnails for all pages
+    generateAllThumbnails();
   };
 
   const handleFileUpload = async (e) => {
@@ -178,6 +233,7 @@ export default function PdfEditor() {
 
       const nextPage = currentPage + 1;
       setCurrentPage(nextPage);
+      setPageInputValue(nextPage.toString());
       renderPage(nextPage);
     }
   };
@@ -192,7 +248,38 @@ export default function PdfEditor() {
 
       const prevPage = currentPage - 1;
       setCurrentPage(prevPage);
+      setPageInputValue(prevPage.toString());
       renderPage(prevPage);
+    }
+  };
+
+  const goToPage = (pageNumber) => {
+    if (pageNumber < 1 || pageNumber > totalPages || pageNumber === currentPage)
+      return;
+
+    // Save current page's text items before navigating
+    setAllPagesTextItems((prev) => ({
+      ...prev,
+      [currentPage]: textItems,
+    }));
+
+    setCurrentPage(pageNumber);
+    setPageInputValue(pageNumber.toString());
+    renderPage(pageNumber);
+  };
+
+  const handlePageInputChange = (e) => {
+    setPageInputValue(e.target.value);
+  };
+
+  const handlePageInputSubmit = (e) => {
+    e.preventDefault();
+    const pageNum = parseInt(pageInputValue);
+    if (!isNaN(pageNum) && pageNum >= 1 && pageNum <= totalPages) {
+      goToPage(pageNum);
+    } else {
+      // Reset to current page if invalid
+      setPageInputValue(currentPage.toString());
     }
   };
 
@@ -324,6 +411,70 @@ export default function PdfEditor() {
 
   return (
     <div className="min-h-screen bg-gray-50 flex">
+      {/* Left Sidebar - Page Thumbnails */}
+      {pdfBytes && (
+        <div className="w-64 bg-white border-r border-gray-200 shadow-lg flex flex-col">
+          {/* Page Input */}
+          <div className="p-4 border-b border-gray-200">
+            <form
+              onSubmit={handlePageInputSubmit}
+              className="flex items-center gap-2"
+            >
+              <Hash size={18} className="text-gray-500" />
+              <input
+                type="text"
+                value={pageInputValue}
+                onChange={handlePageInputChange}
+                onBlur={handlePageInputSubmit}
+                className="flex-1 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                placeholder="Page #"
+              />
+              <span className="text-sm text-gray-500">/ {totalPages}</span>
+            </form>
+          </div>
+
+          {/* Scrollable Thumbnails */}
+          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+            {Array.from({ length: totalPages }, (_, i) => i + 1).map(
+              (pageNum) => (
+                <div
+                  key={pageNum}
+                  onClick={() => goToPage(pageNum)}
+                  className={`cursor-pointer border-2 rounded-lg overflow-hidden transition-all ${
+                    currentPage === pageNum
+                      ? "border-blue-500 shadow-lg ring-2 ring-blue-200"
+                      : "border-gray-200 hover:border-blue-300 hover:shadow-md"
+                  }`}
+                >
+                  <div className="relative bg-gray-100">
+                    {pageThumbnails[pageNum] ? (
+                      <img
+                        src={pageThumbnails[pageNum]}
+                        alt={`Page ${pageNum}`}
+                        className="w-full h-auto"
+                      />
+                    ) : (
+                      <div className="w-full aspect-[8.5/11] flex items-center justify-center text-gray-400">
+                        <span className="text-sm">Loading...</span>
+                      </div>
+                    )}
+                    <div
+                      className={`absolute bottom-0 left-0 right-0 px-2 py-1 text-xs font-medium text-center ${
+                        currentPage === pageNum
+                          ? "bg-blue-500 text-white"
+                          : "bg-gray-800/70 text-white"
+                      }`}
+                    >
+                      Page {pageNum}
+                    </div>
+                  </div>
+                </div>
+              ),
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Hidden file input */}
       <input
         ref={fileInputRef}
@@ -347,9 +498,21 @@ export default function PdfEditor() {
               >
                 <ChevronLeft size={20} />
               </button>
-              <span className="text-sm font-medium text-gray-700 min-w-[100px] text-center">
-                Page {currentPage} of {totalPages}
-              </span>
+              <form
+                onSubmit={handlePageInputSubmit}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={pageInputValue}
+                  onChange={handlePageInputChange}
+                  onBlur={handlePageInputSubmit}
+                  className="w-16 px-2 py-1 text-center border border-gray-300 rounded text-sm font-medium text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <span className="text-sm font-medium text-gray-700">
+                  of {totalPages}
+                </span>
+              </form>
               <button
                 onClick={goToNextPage}
                 disabled={currentPage === totalPages}
@@ -484,7 +647,8 @@ export default function PdfEditor() {
             <ul className="text-sm text-gray-600 space-y-2">
               <li>Click on any text to edit</li>
               <li>Press Enter to save changes</li>
-              <li>Use navigation to switch pages</li>
+              <li>Use sidebar or navigation to switch pages</li>
+              <li>Type page number to jump directly</li>
               <li>Changes update in real-time</li>
               <li>Export when finished</li>
             </ul>
